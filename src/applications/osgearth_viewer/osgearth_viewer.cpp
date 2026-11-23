@@ -8,10 +8,17 @@
 #include <osgEarth/ExampleResources>
 #include <osgEarth/MapNode>
 #include <osgEarth/PhongLightingEffect>
+#include <osgEarth/Registry>
 #include <osgGA/TrackballManipulator>
 #include <iostream>
 
 #include <osgEarth/Metrics>
+
+#ifdef _WIN32
+#include <osgEarth/Gamepad>
+#include <windows.h>
+#include <osgViewer/api/Win32/GraphicsWindowWin32>
+#endif
 
 #define LC "[viewer] "
 
@@ -24,6 +31,11 @@ usage(const char* name)
     std::cout
         << "View an earth file: " << name << " file.earth" << std::endl
         << "View an OSG model: " << name << " [modelfile.ext] [--light]" << std::endl
+#ifdef _WIN32
+        << "  Windows XInput controllers are detected automatically (earth files, foreground window only)" << std::endl
+        << "    Left stick: pan; right stick: heading/pitch; LT/RT: zoom out/in" << std::endl
+        << "    LB/RB: slow/fast; A: home. Release controls after connecting or switching windows." << std::endl
+#endif
         << Util::MapNodeHelper().usage() << std::endl;
 
     return 0;
@@ -39,6 +51,19 @@ main(int argc, char** argv)
 
     // start up osgEarth
     osgEarth::initialize(arguments);
+
+#ifdef _WIN32
+    // Use the window's DPI for map symbols and text, with system DPI as the fallback.
+    Registry::instance()->setDevicePixelRatioFunction([](osg::GraphicsContext* gc)
+        {
+            if (gc)
+            {
+                auto win = dynamic_cast<osgViewer::GraphicsWindowWin32*>(gc);
+                if (win) return GetDpiForWindow(win->getHWND()) / 96.0f;
+            }
+            return GetDpiForSystem() / 96.0f;
+        });
+#endif
 
     // create a simple view
     osgViewer::Viewer viewer(arguments);
@@ -56,6 +81,11 @@ main(int argc, char** argv)
         if (MapNode::get(node))
         {
             viewer.setSceneData(node);
+#ifdef _WIN32
+            // Polling needs frames even when idle to detect newly connected controllers.
+            viewer.setRunFrameScheme(osgViewer::ViewerBase::CONTINUOUS);
+            viewer.addEventHandler(new GamepadHandler());
+#endif
             return viewer.run();
         }
         else

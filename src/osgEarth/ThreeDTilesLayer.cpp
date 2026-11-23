@@ -8,6 +8,7 @@
 #include <osgEarth/Registry>
 #include <osgEarth/ThreeDTilesLayer>
 #include <osg/BlendFunc>
+#include <cmath>
 
 #define LC "[ThreeDTilesLayer] " << getName() << " : "
 
@@ -54,7 +55,11 @@ ThreeDTilesLayer::Options::getConfig() const
     Config conf = VisibleLayer::Options::getConfig();
     conf.set("url", _url);
     conf.set("max_sse", _maximumScreenSpaceError);
+    conf.set("refinement_suffix", refinementSuffix());
+    conf.set("refinement_scale", refinementScale());
+    conf.set("ignore_unlit", ignoreUnlit());
     conf.set("nvgl", nvgl());
+    conf.set("backface_culling", backfaceCulling());
     return conf;
 }
 
@@ -64,7 +69,13 @@ ThreeDTilesLayer::Options::fromConfig( const Config& conf )
     _maximumScreenSpaceError.init(15.0f);
     conf.get("url", _url);
     conf.get("max_sse", _maximumScreenSpaceError);
+    conf.get("refinement_suffix", refinementSuffix());
+    conf.get("refinement_scale", refinementScale());
+    if (!std::isfinite(*refinementScale()) || *refinementScale() <= 0.0f)
+        refinementScale().unset();
+    conf.get("ignore_unlit", ignoreUnlit());
     conf.get("nvgl", nvgl());
+    conf.get("backface_culling", backfaceCulling());
 }
 
 //........................................................................
@@ -95,15 +106,21 @@ ThreeDTilesLayer::openImplementation()
     if (parentStatus.isError())
         return parentStatus;
 
+    return openTileset(*_options->url(), "");
+}
+
+Status
+ThreeDTilesLayer::openTileset(const URI& url, const std::string& authorizationHeader)
+{
     osg::ref_ptr< osgDB::Options > readOptions = osgEarth::Registry::instance()->cloneOrCreateOptions(this->getReadOptions());
 
-    ReadResult rr = _options->url()->readString(readOptions.get());
+    ReadResult rr = url.readString(readOptions.get());
     if (rr.failed())
     {
         return Status(Status::ResourceUnavailable, Stringify() << "Error loading tileset: " << rr.errorDetail());
     }
 
-    Tileset* tileset = Tileset::create(rr.getString(), _options->url()->full());
+    Tileset* tileset = Tileset::create(rr.getString(), url.full());
     if (!tileset)
     {
         return Status(Status::GeneralError, "Bad tileset");
@@ -127,7 +144,14 @@ ThreeDTilesLayer::openImplementation()
         };
     }
 
-    _tilesetNode = new ThreeDTilesetNode(tileset, "", getSceneGraphCallbacks(), readOptions.get(), processContent);
+    if (*options().ignoreUnlit())
+    {
+        readOptions->setOptionString(readOptions->getOptionString() + " gltfIgnoreUnlit");
+    }
+
+    _tilesetNode = new ThreeDTilesetNode(tileset, authorizationHeader, getSceneGraphCallbacks(),
+        readOptions.get(), processContent, *options().refinementSuffix());
+    _tilesetNode->setRefinementScale(*options().refinementScale());
     if (textures.valid())
     {
         _tilesetNode->getOrCreateStateSet()->setAttribute(textures, osg::StateAttribute::ON);
@@ -142,6 +166,12 @@ ThreeDTilesLayer::openImplementation()
             return true;
         }));
     }
+    // OVERRIDE is required because the glTF reader enables culling in the content state below this node.
+    if (!*options().backfaceCulling())
+    {
+        _tilesetNode->getOrCreateStateSet()->setMode(GL_CULL_FACE, osg::StateAttribute::OFF | osg::StateAttribute::OVERRIDE);
+    }
+
     _tilesetNode->setMaximumScreenSpaceError(*options().maximumScreenSpaceError());
     _tilesetNode->setOwnerName(getName());
 
@@ -161,6 +191,17 @@ ThreeDTilesLayer::setMaximumScreenSpaceError(float maximumScreenSpaceError)
     if (_tilesetNode)
     {
         _tilesetNode->setMaximumScreenSpaceError(maximumScreenSpaceError);
+    }
+}
+
+void
+ThreeDTilesLayer::setRefinementScale(float scale)
+{
+    if (std::isfinite(scale) && scale > 0.0f)
+    {
+        options().refinementScale() = scale;
+        if (_tilesetNode.valid())
+            _tilesetNode->setRefinementScale(scale);
     }
 }
 

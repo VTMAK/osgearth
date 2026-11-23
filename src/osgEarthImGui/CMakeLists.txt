@@ -46,6 +46,7 @@ set(STOCK_PANELS
     VegetationLayerGUI
 
     # osgEarthPrestige
+    PrestigeLabelLayerGUI
     PrestigeVegetationLayerGUI
     PrestigeGrimeLayerGUI
     PrestigeAssetsGUI
@@ -61,6 +62,7 @@ set(LIB_HEADERS
     ImGuiEventHandler
     ImGuiApp
     ImGuiPanel
+    OverdrawOverlay
     ScreenSpaceErrorControls )
     
 set(LIB_SOURCES 

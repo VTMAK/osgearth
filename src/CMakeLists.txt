@@ -10,6 +10,12 @@ set(OSGEARTH_PUBLIC_DEPENDENCIES)
 # for both building the osgEarth.lib AND for building consumer libraries.
 if(NOT OSGEARTH_BUILD_SHARED_LIBS)
     add_definitions(-DOSGEARTH_LIBRARY_STATIC)
+    if(OSGEARTH_ENABLE_SLUGHORN)
+        list(APPEND OSGEARTH_PUBLIC_DEPENDENCIES Slughorn)
+        if(OSGEARTH_BUILD_PRESTIGE_NODEKIT)
+            list(APPEND OSGEARTH_PUBLIC_DEPENDENCIES Freetype harfbuzz)
+        endif()
+    endif()
 endif()
 
 if(OSGEARTH_BUILD_IMGUI_NODEKIT)
@@ -54,7 +60,20 @@ if(OSGEARTH_BUILD_LEGACY_SPLAT_NODEKIT)
 endif()
 
 # plugins:
+find_package(basisu CONFIG QUIET)
+if(TARGET basisu::basisu_encoder)
+    set(OSGEARTH_HAVE_BASISU ON)
+endif()
 add_subdirectory(osgEarthDrivers)
+if(TARGET osgdb_fastdxt)
+    set(OSGEARTH_HAVE_FASTDXT ON)
+endif()
+if(TARGET osgdb_stbdxt)
+    set(OSGEARTH_HAVE_STBDXT ON)
+    if(OSGEARTH_HAVE_BASISU AND OSGEARTH_BASISU_HAS_BC_ENCODERS)
+        set(OSGEARTH_HAVE_BASISU_BC_ENCODERS ON)
+    endif()
+endif()
 
 # apps and tools:
 if(OSGEARTH_BUILD_TOOLS OR OSGEARTH_BUILD_EXAMPLES)

@@ -5,6 +5,7 @@
 #include "TerrainTileModelFactory"
 #include "Map"
 #include "Registry"
+#include "FeatureImageLayer"
 #include "LandCoverLayer"
 #include "TerrainConstraintLayer"
 #include "Metrics"
@@ -23,6 +24,7 @@
 using namespace osgEarth;
 
 #define LABEL_IMAGERY "Terrain images"
+#define LABEL_FEATURE_IMAGES "FeatureImageLayer tiles"
 #define LABEL_NORMALMAP "Terrain normals"
 #define LABEL_ELEVATION "Terrain elevation"
 #define LABEL_COVERAGE "Terrain coverage"
@@ -288,7 +290,7 @@ TerrainTileModelFactory::addImageLayer(
 
     if (tex)
     {
-        tex->category() = LABEL_IMAGERY;
+        tex->category() = dynamic_cast<FeatureImageLayer*>(imageLayer) ? LABEL_FEATURE_IMAGES : LABEL_IMAGERY;
 
         tex->name() =
             model->key.str() + ":" +
@@ -450,8 +452,7 @@ TerrainTileModelFactory::addElevation(
             model->elevation.revision = combinedRevision;
             model->elevation.texture = Texture::create(elevTex->getElevationTile());
 
-            auto a = elevTex->getMaxima(); auto& minh = a.first; auto& maxh = a.second;
-            //auto [minh, maxh] = elevTex->getMaxima(); // c++17
+            const auto [minh, maxh] = elevTex->getMaxima();
 
             if (elevTex->encoding() != ElevationTile::Encoding::R32F)
             {
@@ -465,6 +466,7 @@ TerrainTileModelFactory::addElevation(
             }
 
             model->elevation.texture->category() = LABEL_ELEVATION;
+            model->elevation.texture->name() = key.str() + ":elevation";
 
             model->elevation.minHeight = minh;
             model->elevation.maxHeight = maxh;

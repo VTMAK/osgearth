@@ -189,8 +189,10 @@ namespace osgEarth
     };
 
     /** CPU-only, single-threaded page builder. Inputs are read without mutation.
-     * Unsupported local render state is rejected; place common shader/uniform/
-     * raster state above the consuming drawable. No geometry may change after finish.
+     * By default the caller is responsible for local render state that Chonk cannot encode.
+     * Set OSGEARTH_CHONK_ENFORCE_ELIGIBILITY=1 before startup to reject ineligible meshes.
+     * Place shared shader, uniform and raster state above the consuming drawable.
+     * Geometry is immutable after finish.
      */
     class OSGEARTH_EXPORT ChonkGeometryPageBuilder
     {
@@ -205,7 +207,7 @@ namespace osgEarth
         ChonkGeometryPageBuilder(ChonkGeometryPageBuilder&&) = default;
 
         //! Append one static object as one cullable mesh. Returns INVALID_MESH on
-        //! unsupported content, invalid indices, exhaustion, or a finished builder.
+        //! encoding failure, invalid indices, exhaustion, strict eligibility rejection, or a finished builder.
         //! Pixel limits affect this mesh only. Failure rolls back the append.
         ChonkGeometryPage::MeshId addMesh(osg::Node* node,
             float farPixelScale = 0.0f, float nearPixelScale = FLT_MAX);
@@ -278,8 +280,10 @@ namespace osgEarth
             osg::Node* node, std::shared_ptr<ChonkFactory> factory);
 
         //! Convert a loaded model/cell, packing compatible static ordinary meshes
-        //! as well as external instances. Preserve unsupported branches and track
-        //! external reloads on update traversal; never flatten paging boundaries.
+        //! as well as external instances. Converted draws may drop unsupported local render state.
+        //! Set OSGEARTH_CHONK_ENFORCE_ELIGIBILITY=1 before startup to leave ineligible draws
+        //! on their original path. Dynamic branches and paging boundaries retain their structure.
+        //! External reloads are tracked on update traversal.
         //! Leave a lone ordinary primitive set on its original draw path unless
         //! the model also contains an instance batch. Multiple primitive sets can
         //! still benefit from packing, even within one Geometry. Reloads recheck
@@ -578,6 +582,17 @@ namespace osgEarth
             };
             std::vector<DrawGroup> _drawGroups;
             GLBuffer::Ptr _templateBuf, _groupBuf;
+            GLBuffer::Ptr _cutoutCounts[2]; // separate offset-zero NV draw parameters for early and late cutouts
+            struct DepthBands
+            {
+                GLBuffer::Ptr centers, visible, commands;
+                GLBuffer::Ptr parameters[8]; // NV indirect counts require offset zero on some drivers
+                unsigned drawNumber = 0;
+            };
+            std::shared_ptr<DepthBands> _bands;
+            bool _canBin = false;
+            GLint _maxBandBytes = 0;
+            void (GL_APIENTRY* _bindBuffersBase)(GLenum, GLuint, GLsizei, const GLuint*) = nullptr;
             GLVAO::Ptr _coreVAO;
             unsigned _outputCapacity = 0;
             std::uint64_t _dataRevision = 0;
@@ -615,7 +630,9 @@ namespace osgEarth
             void cull(osg::State& state, int pass, const OcclusionFrame* frame);
             //! Draws one List with the currently applied program; unculled drawables draw
             //! everything as EARLY_CUTOUT.
-            void draw(osg::State& state, int list);
+            void draw(osg::State& state, int list, osg::Program* binning = nullptr);
+            //! Partitions the early opaque list and draws occupied mesh/band commands; false selects the original list.
+            bool drawBanded(osg::State&, osg::Program&, GLenum elementType);
             //! Finds or creates the camera's visibility bits, initially all visible, pruning
             //! entries for dead or long-unused cameras.
             GLBuffer::Ptr visibility(osg::State& state, const OcclusionFrame& frame);
@@ -636,7 +653,7 @@ namespace osgEarth
         void update_and_cull_batches(osg::State& state, int pass, const OcclusionFrame* frame) const;
 
         //! Draws one List; multi-view passes draw everything as EARLY_CUTOUT.
-        void draw_batches(osg::State& state, int list) const;
+        void draw_batches(osg::State& state, int list, osg::Program* binning) const;
 
         void dirtyGLObjects();
 
@@ -706,9 +723,16 @@ namespace osgEarth
         //! Whether Chonk drawables draw nearest first.
         static bool getFrontToBack();
 
+        //! Enables eight eye-depth bands within each eligible opaque drawable. Thread-safe, default on.
+        static void setDepthBinning(bool value);
+
+        //! Whether single-view color draws can use instance depth bands.
+        static bool getDepthBinning();
+
     private:
         osg::ref_ptr<osg::StateSet> _cullSS, _hizSS, _opaqueSS;
 
+        osg::ref_ptr<osg::Program> _bandProgram;
         friend class ChonkDrawable;
 
         // One graph per pass position, in draw order; several share a state set.
@@ -727,8 +751,9 @@ namespace osgEarth
         };
         struct DrawLeaf : public Util::CustomRenderLeaf {
             //! publish: this leaf issues the barrier that exposes the preceding culling results.
-            DrawLeaf(osgUtil::RenderLeaf*, int list, bool first, bool last, bool publish);
+            DrawLeaf(osgUtil::RenderLeaf*, int list, bool first, bool last, bool publish, osg::Program* binning);
             void draw(osg::State&) override;
+            osg::Program* _binning; // owned by this leaf's render bin
             int _list;
             bool _first, _last, _publish;
             osg::Vec2f _coverage{0.0f,1.0f}; // immutable per-leaf snapshot, independent of flattened bin state
