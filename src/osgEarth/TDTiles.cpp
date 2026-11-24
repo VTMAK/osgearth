@@ -2061,10 +2061,11 @@ void ThreeDTilesetNode::traverse(osg::NodeVisitor& nv)
             _lastExpiredFrame = nv.getFrameStamp()->getFrameNumber();
         }
     }
-    else if (nv.getVisitorType() == nv.CULL_VISITOR)
-    {
-        auto* cv = static_cast<osgUtil::CullVisitor*>(&nv);
+	else if (nv.getVisitorType() == nv.CULL_VISITOR)
+	{
+		osgUtil::CullVisitor* cv = static_cast<osgUtil::CullVisitor*>(&nv);
         const auto* camera = cv->getCurrentCamera();
+
         CullContext context;
         context.tileset = this;
         context.inverseView = camera->getInverseViewMatrix();
