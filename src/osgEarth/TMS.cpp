@@ -291,7 +291,28 @@ TileMap::getURL(const osgEarth::TileKey& tilekey, bool invertY)
             {
                 if (!itr->getHref().empty())
                 {
-                    return itr->getHref() + "/" + std::to_string(x) + "/" + std::to_string(y) + "." + _format.getExtension();
+                    // An absolute href is used as-is. A relative href (e.g., "0", as written by
+                    // gdal2tiles) is relative to the location of the tile map document.
+                    std::string href = itr->getHref();
+                    if (!osgDB::containsServerAddress(href) && !osgDB::isAbsolutePath(href))
+                    {
+                        std::string base;
+                        if (osgDB::containsServerAddress(_filename))
+                        {
+                            // a remote tile map is either an XML document or a folder-style resource.
+                            base = osgDB::getLowerCaseFileExtension(_filename) == "xml" ?
+                                osgDB::getFilePath(_filename) : _filename;
+                            while (!base.empty() && base.back() == '/') base.pop_back();
+                        }
+                        else
+                        {
+                            base = osgDB::getFilePath(_filename);
+                        }
+
+                        if (!base.empty())
+                            href = base + "/" + href;
+                    }
+                    return href + "/" + std::to_string(x) + "/" + std::to_string(y) + "." + _format.getExtension();
                 }
                 else if (osgDB::containsServerAddress(_filename))
                 {
@@ -809,6 +830,38 @@ TMS::Driver::close()
     _forceRGBWrites = false;
 }
 
+namespace
+{
+    // Locations to look for the tile map document: the URI as given, followed by the
+    // conventional document names. "tms.xml" is the name osgEarth writes; gdal2tiles
+    // and others write "tilemapresource.xml". If the URI names one of them, the other
+    // is tried next to it; otherwise the URI is treated as the folder holding one.
+    std::vector<URI> getTileMapCandidates(const URI& uri)
+    {
+        static const char* names[] = { "tms.xml", "tilemapresource.xml" };
+
+        std::vector<URI> result;
+        result.push_back(uri);
+
+        const std::string& full = uri.full();
+        std::string name = osgEarth::toLower(osgDB::getSimpleFileName(full));
+        bool named = (name == names[0] || name == names[1]);
+
+        std::string folder = named ? osgDB::getFilePath(full) : full;
+        while (!folder.empty() && (folder.back() == '/' || folder.back() == '\\'))
+            folder.pop_back();
+
+        for (auto candidate : names)
+        {
+            if (!named || name != candidate)
+            {
+                result.push_back(URI(folder.empty() ? std::string(candidate) : folder + "/" + candidate, uri.context()));
+            }
+        }
+        return result;
+    }
+}
+
 Status
 TMS::Driver::open(const URI& uri,
                   osg::ref_ptr<const Profile>& profile,
@@ -835,9 +888,22 @@ TMS::Driver::open(const URI& uri,
     // Is this a new repo? (You can only create a new repo at a local non-archive URI.)
     bool isNewRepo = false;
 
+    // Where the tile map document might be.
+    std::vector<URI> candidates = getTileMapCandidates(uri);
+
+    bool exists = false;
+    for (auto& candidate : candidates)
+    {
+        if (osgDB::fileExists(candidate.full()))
+        {
+            exists = true;
+            break;
+        }
+    }
+
     if (!uri.isRemote() &&
         !osgEarth::isPathToArchivedFile(uri.full()) &&
-        !osgDB::fileExists(uri.full()) )
+        !exists )
     {
         isNewRepo = true;
 
@@ -881,12 +947,34 @@ TMS::Driver::open(const URI& uri,
 
     else
     {
-        // Attempt to read the tile map parameters from a TMS TileMap XML tile on the server:
-        _tileMap = TMS::TileMapReaderWriter::read( uri, readOptions );
+        // Attempt to read the tile map parameters from a TMS TileMap XML document,
+        // trying the URI as given and then each of the conventional document names:
+        for (auto& candidate : candidates)
+        {
+            // skip a local path that is not a file (e.g., the folder itself)
+            if (!candidate.isRemote() &&
+                !osgEarth::isPathToArchivedFile(candidate.full()) &&
+                osgDB::fileType(candidate.full()) != osgDB::REGULAR_FILE)
+            {
+                continue;
+            }
+
+            _tileMap = TMS::TileMapReaderWriter::read( candidate, readOptions );
+            if (_tileMap.valid())
+            {
+                if (candidate.full() != uri.full())
+                {
+                    OE_INFO << LC << uri.base() << ": found tile map at " << candidate.full() << std::endl;
+                }
+                break;
+            }
+        }
 
         if (!_tileMap.valid())
         {
-            return Status::Error( Status::ResourceUnavailable, Stringify() << "Failed to read configuration from " << uri.full() );
+            return Status::Error( Status::ResourceUnavailable, Stringify()
+                << "Failed to read configuration from " << uri.full()
+                << " (also tried tms.xml and tilemapresource.xml)" );
         }
 
         OE_DEBUG << LC << uri.base()
