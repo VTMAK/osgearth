@@ -1,0 +1,122 @@
+/* osgEarth
+ * Copyright 2026 Pelican Mapping
+ * MIT License
+ */
+#pragma once
+
+#include <osgEarth/Math>
+#include <osg/CullStack>
+
+namespace osgEarth { namespace REX
+{
+    //! Camera-dependent subdivision test shared by all tiles in one terrain traversal.
+    struct ScreenSpaceLOD
+    {
+        struct Bounds
+        {
+            osg::Vec3d center;
+            osg::Vec3f halfAxis[3];
+            float size;
+
+            //! Cache the elevated center and oriented half-axes whenever the local mesh bounds change.
+            void set(const osg::BoundingBox& box, const osg::Matrix& local2world)
+            {
+                center = osg::Vec3d(box.center()) * local2world;
+                const auto half = (box._max - box._min) * 0.5f;
+                for (int i = 0; i < 3; ++i)
+                {
+                    halfAxis[i].set(
+                        local2world(i, 0) * half[i],
+                        local2world(i, 1) * half[i],
+                        local2world(i, 2) * half[i]);
+                }
+
+                // Preserve the mean horizontal dimension and minimum size used by the pixel-size heuristic.
+                size = std::max(1.0f, float(half.x() + half.y()));
+            }
+        };
+
+        float threshold = 0.0f;
+
+        //! Capture the projection and world-to-eye depth equation once before traversing the terrain.
+        void set(const osg::CullStack& cull, float pixelThreshold)
+        {
+            threshold = pixelThreshold;
+            const auto& proj = *cull.getProjectionMatrix();
+            _scale = std::abs(proj(1, 1)) * cull.getViewport()->height() * 0.5;
+            _ortho = ProjectionMatrix::isOrtho(proj);
+            const auto& mv = *cull.getModelViewMatrix();
+            _forward.set(-mv(0, 2), -mv(1, 2), -mv(2, 2));
+            _offset = -mv(3, 2);
+            _axisDirection = _forward;
+        }
+
+        //! Test the visible portion of the box after the culling set has tested this tile's sphere.
+        bool shouldSubdivide(const Bounds& box, const osg::CullingSet& cullingSet) const
+        {
+            const double scaledSize = box.size * _scale;
+            if (_ortho)
+                return scaledSize > threshold;
+
+            // Keep Earth-centered positions in double precision and project only relative offsets as floats.
+            const double centerDepth = box.center * _forward + _offset;
+            const osg::Vec3f depths = projectAxes(box, _axisDirection);
+            const double nearestDepth = centerDepth - sumAbs(depths);
+            if (!(scaledSize > threshold * std::max(nearestDepth, 1.0)))
+                return false;
+
+            // OSG's sphere test clears the result bits for planes that fully contain this tile.
+            const auto& frustum = cullingSet.getFrustum();
+            auto mask = frustum.getResultMask() & frustum.getCurrentMask();
+            if (!mask || !(cullingSet.getCullingMask() & osg::CullingSet::VIEW_FRUSTUM_CULLING))
+                return true;
+
+            const bool centerNeedsSplit = scaledSize > threshold * centerDepth;
+            const double tolerance = 1e-6 * box.size; // Allow for roundoff in the projected half-axes.
+            for (const auto& plane : frustum.getPlaneList())
+            {
+                if (!mask)
+                    break;
+                const bool active = (mask & 1u) != 0;
+                mask >>= 1;
+                if (!active)
+                    continue;
+
+                const double distance = plane.distance(box.center) + tolerance;
+                if (distance >= 0.0 && centerNeedsSplit)
+                    continue;
+
+                // A sphere can straddle this plane even when the entire terrain box is outside.
+                const osg::Vec3f offsets = projectAxes(box, plane.getNormal());
+                if (distance < -sumAbs(offsets))
+                    return false;
+
+                // Inside the plane, signed distance is nonnegative, so depth - distance is a lower
+                // bound on visible depth. Minimize that linear expression over the box without clipping.
+                const double visibleDepthBound = centerDepth - distance - sumAbs(depths - offsets);
+                if (scaledSize <= threshold * std::max(visibleDepthBound, 1.0))
+                    return false;
+            }
+            return true;
+        }
+
+    private:
+        //! Project the three oriented half-axes onto a direction, preserving signs for combined bounds.
+        static osg::Vec3f projectAxes(const Bounds& box, const osg::Vec3f& direction)
+        {
+            return osg::Vec3f(box.halfAxis[0] * direction, box.halfAxis[1] * direction, box.halfAxis[2] * direction);
+        }
+
+        //! Return the support radius of the box from its projected half-axes.
+        static float sumAbs(const osg::Vec3f& v)
+        {
+            return std::abs(v.x()) + std::abs(v.y()) + std::abs(v.z());
+        }
+
+        osg::Vec3d _forward;
+        osg::Vec3f _axisDirection;
+        double _offset = 0.0;
+        double _scale = 0.0;
+        bool _ortho = false;
+    };
+} }

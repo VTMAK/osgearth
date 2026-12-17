@@ -7,6 +7,7 @@
 #include "Common"
 #include "GeometryPool"
 #include "RenderBindings"
+#include "ScreenSpaceLOD"
 #include "TileDrawable"
 #include "TileRenderModel"
 
@@ -32,6 +33,7 @@ namespace osgEarth { namespace REX
         osg::ref_ptr<TileDrawable> _drawable;
         osg::ref_ptr<osg::Node> _debugNode;
         int _lastFramePassedCull = 0;
+        ScreenSpaceLOD::Bounds _lodBounds;
 
     public:
         //! Caches culling data from an already initialized drawable without rebuilding its mesh or KdTree.
@@ -59,15 +61,6 @@ namespace osgEarth { namespace REX
                 }
             }
             return false;
-        }
-
-        //! Size of this node on the screen in pixels; used for culling decisions
-        //! when using in SCREEN_SPACE lod method.
-        inline float getPixelSize(osg::CullStack* cull) const
-        {
-            return Util::getPixelSize(
-                cull, getMatrix().getTrans(),
-                0.5 * (_drawable->_bboxHalfWidth + _drawable->_bboxHalfHeight));
         }
 
     protected:

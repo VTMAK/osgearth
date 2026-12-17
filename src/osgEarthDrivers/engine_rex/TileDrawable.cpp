@@ -64,7 +64,6 @@ TileDrawable::TileDrawable(
     _key(key),
     _geom(geometry),
     _tileSize(tileSize),
-    _bboxRadius(1.0),
     _bboxCB(NULL),
     _kdTreeReleaser(kdTreeReleaser),
     _kdTreePool(kdTreePool)
@@ -237,10 +236,6 @@ TileDrawable::computeBoundingBox() const
     {
         (*_bboxCB)(_key, box);
     }
-
-    _bboxRadius = box.radius();
-    _bboxHalfWidth = 0.5 * (box.xMax() - box.xMin());
-    _bboxHalfHeight = 0.5 * (box.yMax() - box.yMin());
 
     return box;
 }

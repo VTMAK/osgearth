@@ -7,6 +7,7 @@
 #include <osgEarth/NavigationManipulators>
 #include <osgEarth/ExampleResources>
 #include <osgEarth/GLUtils>
+#include <osg/Stats>
 #include <osgViewer/Viewer>
 #include <osgGA/TrackballManipulator>
 
@@ -330,6 +331,13 @@ main(int argc, char** argv)
         // Let the view own the graph so a reload can release the previous scene.
         node = nullptr;
         viewer.realize();
+
+        // Match ImGuiEventHandler's draw camera. Enable REX statistics before the first frame.
+        auto* guiCamera = viewer.getNumSlaves() > 0 ? viewer.getSlave(0)._camera.get() : viewer.getCamera();
+        if (!guiCamera->getStats())
+            guiCamera->setStats(new osg::Stats("Camera"));
+        guiCamera->getStats()->collectStats("osgEarth.SSE", true);
+
         while (!viewer.done())
         {
             systemPanel->syncTimingCollection(viewer);

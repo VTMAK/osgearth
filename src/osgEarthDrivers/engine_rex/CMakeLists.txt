@@ -63,6 +63,7 @@ SET(TARGET_H
     LayerDrawable
     LoadTileData
     RenderBindings
+    ScreenSpaceLOD
     SurfaceNode
     TerrainCuller
     TerrainRenderData
