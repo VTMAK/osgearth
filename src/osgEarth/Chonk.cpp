@@ -3,6 +3,7 @@
 * MIT License
 */
 #include "Chonk"
+#include "DepthPyramid"
 #include "Color"
 #include "GLUtils"
 #include "Metrics"
@@ -464,6 +465,23 @@ namespace
             _alphaStack.pop();
         }
 
+        // Whether the geometry being visited draws back faces: the nearest stateset on the
+        // node path, the geometry's own included, that sets GL_CULL_FACE turns it off.
+        // OVERRIDE and PROTECTED flags are not modeled.
+        bool cullFaceOff() const
+        {
+            const osg::NodePath& path = getNodePath();
+            for (auto node = path.rbegin(); node != path.rend(); ++node)
+            {
+                const osg::StateSet* stateset = (*node)->getStateSet();
+                if (!stateset) continue;
+                auto cull = stateset->getModeList().find(GL_CULL_FACE);
+                if (cull != stateset->getModeList().end())
+                    return !(cull->second & osg::StateAttribute::ON);
+            }
+            return false;
+        }
+
         void apply(osg::Node& node)
         {
             bool pushed = pushStateSet(node.getStateSet());
@@ -525,6 +543,9 @@ namespace
                 const bool alphaMaterial = _alphaStack.top();
                 if (alphaMaterial)
                     chonk->_alphaMaterials.insert(material->index);
+                const bool twoSided = cullFaceOff();
+                if (twoSided)
+                    chonk->_twoSidedMaterials.insert(material->index);
                 std::unordered_map<GLshort, ChonkMaterial::Ptr> extendedVariants;
                 osg::Vec3f n;
                 const osg::Matrixd normalMatrix = osg::Matrixd::inverse(matrix);
@@ -617,6 +638,8 @@ namespace
                             retainMaterial(chonk, variant);
                             if (alphaMaterial) // same albedo as its base material
                                 chonk->_alphaMaterials.insert(variant->index);
+                            if (twoSided)
+                                chonk->_twoSidedMaterials.insert(variant->index);
                         }
                         v.material_index = variant->index;
                     }
@@ -762,6 +785,64 @@ Chonk::getOrCreateCommands(osg::State& state) const
     gs.ebo->makeResident(state);
 
     return gs.commands;
+}
+
+namespace
+{
+    // Copies positions and triangle indices into a plain geometry that OSG can intersect, and
+    // builds its KdTree. `indices` are relative to `vertices`. The mesh is never drawn.
+    osg::ref_ptr<osg::Geometry> makeProxyMesh(const std::string& name,
+        const Chonk::VertexGPU* vertices, std::size_t vertexCount,
+        const Chonk::element_t* indices, std::size_t indexCount)
+    {
+        osg::ref_ptr<osg::Vec3Array> positions = new osg::Vec3Array();
+        positions->reserve(vertexCount);
+        for (std::size_t i = 0; i < vertexCount; ++i)
+            positions->push_back(vertices[i].position);
+
+        osg::ref_ptr<osg::Geometry> mesh = new osg::Geometry();
+        mesh->setName(name);
+        mesh->setUseDisplayList(false);
+        mesh->setUseVertexBufferObjects(false); // never drawn, so it must not claim buffer objects
+        mesh->setVertexArray(positions);
+        if (vertexCount <= 65536u)
+        {
+            // half the index memory for the common small mesh
+            osg::ref_ptr<osg::DrawElementsUShort> elements = new osg::DrawElementsUShort(GL_TRIANGLES);
+            elements->reserve(indexCount);
+            for (std::size_t i = 0; i < indexCount; ++i)
+                elements->push_back(GLushort(indices[i]));
+            mesh->addPrimitiveSet(elements);
+        }
+        else
+        {
+            mesh->addPrimitiveSet(new osg::DrawElementsUInt(GL_TRIANGLES, unsigned(indexCount), indices));
+        }
+
+        // An intersector reads the bounds and the KdTree. Make both here, before any other
+        // thread can see the mesh.
+        mesh->getBoundingBox();
+        Util::InstancedGeometryProxy::buildKdTree(*mesh);
+        return mesh;
+    }
+}
+
+osg::Geometry*
+Chonk::getOrCreateProxyMesh() const
+{
+    // A chonk is shared by many drawables. Whichever places it first makes the mesh.
+    std::call_once(_proxyMeshOnce, [this]()
+    {
+        if (!_vbo_store.empty() && !_ebo_store.empty())
+            _proxyMesh = makeProxyMesh(_name, _vbo_store.data(), _vbo_store.size(), _ebo_store.data(), _ebo_store.size());
+    });
+    return _proxyMesh.get();
+}
+
+osg::Geometry*
+ChonkGeometryPage::getProxyMesh(MeshId id) const
+{
+    return id < _proxyMeshes.size() ? _proxyMeshes[id].get() : nullptr;
 }
 
 const osg::BoundingBoxf&
@@ -1103,22 +1184,15 @@ namespace
     // not use this policy. No geometry/material encoding or GL work occurs here.
     struct SceneBatchingCheck : osg::NodeVisitor
     {
-        struct Dependency {
-            osg::ref_ptr<ExternalNode> node;
-            osg::ref_ptr<osg::Node> payload;
-        };
         unsigned draws = 0;
         bool instanced = false;
-        std::vector<Dependency> dependencies;
 
-        // Include masked branches conservatively; stop counting once batching
-        // may help. Retain snapshots only when a singleton needs reload tracking.
+        // Include masked branches conservatively; stop counting once batching may help.
         SceneBatchingCheck() : osg::NodeVisitor(TRAVERSE_ALL_CHILDREN) { setNodeMaskOverride(~0u); }
         // Existing instance batches keep their conversion policy, including a
         // single prototype used by many placements and an adjacent unique mesh.
         bool canBatch() const { return instanced || draws > 1; }
         // Count external payloads without flattening or modifying their wrappers.
-        // Empty/singleton ordinary assets remain observable for later reloads.
         void apply(osg::Node& node) override
         {
             if (canBatch()) return;
@@ -1126,9 +1200,7 @@ namespace
                 instanced = true;
             else if (auto* external = dynamic_cast<ExternalNode*>(&node))
             {
-                auto payload = external->getExternalNode();
-                dependencies.push_back({external, payload});
-                if (payload) payload->accept(*this);
+                if (auto payload = external->getExternalNode()) payload->accept(*this);
             }
             else traverse(node);
         }
@@ -1140,7 +1212,7 @@ namespace
     };
 
     // Accumulate a cell's unique meshes in capped pages, retaining original
-    // geometry on individual append failures. Used only during rebuild/update.
+    // geometry on individual append failures. Used only during conversion.
     struct ScenePages
     {
         ChonkFactory& factory;
@@ -1180,32 +1252,28 @@ namespace
         }
     };
 
-    // The containing cell owns the source wrappers, so manager-wide reloads
-    // and unloads still reach this consumer. Only rendering children change.
+    // A converted cell. Chonk drawables draw the source graph's compatible content, and whatever
+    // could not be converted stays on its original path as a child. The conversion runs once, in the
+    // constructor. The source graph is only read and is not kept, so the cell does not follow later
+    // edits to it or to its external assets.
     class ExternalChonkGroup : public osg::Group
     {
     public:
-        // Own the borrowed graph/factory until all converted geometry is retired.
+        // Converts the source graph. Shares the factory until all converted geometry is retired.
         ExternalChonkGroup(osg::Node* source, std::shared_ptr<ChonkFactory> factory, bool packUnique = false,
             int renderBin = 3, int twoSidedRenderBin = 4) :
-            _source(source), _factory(std::move(factory)), _packUnique(packUnique),
+            _factory(std::move(factory)), _packUnique(packUnique),
             _renderBin(renderBin), _twoSidedRenderBin(twoSidedRenderBin)
         {
             setName(source->getName() + " Chonk geometry");
-            setUpdateCallback(new LambdaCallback<>([this](osg::NodeVisitor&)
-                { refresh(); return true; }));
-            rebuild();
+            build(source);
         }
 
     private:
-        struct Dependency {
-            osg::ref_ptr<InstancedExternalNode> node;
-            std::uint64_t revision;
-        };
-        osg::ref_ptr<osg::Node> _source;
         std::shared_ptr<ChonkFactory> _factory;
-        std::vector<Dependency> _dependencies;
-        std::vector<SceneBatchingCheck::Dependency> _ordinaryDependencies;
+        // Keeps each converted external asset loaded. The nodes that referenced it go away with the
+        // source graph, and the factory finds an asset's Chonk again only while the asset is alive.
+        std::vector<osg::ref_ptr<osg::Referenced>> _assets;
         bool _packUnique;
         const int _renderBin, _twoSidedRenderBin;
 
@@ -1228,7 +1296,6 @@ namespace
             if (auto* external = dynamic_cast<InstancedExternalNode*>(node))
             {
                 auto payload = external->getExternalNode();
-                _dependencies.push_back({external, external->getRenderRevision()});
                 if (!payload || !external->isUsingHardwareInstancing() || node->getNodeMask() != ~0u)
                     return node;
                 for (const auto& matrix : external->getMatrices())
@@ -1243,6 +1310,7 @@ namespace
                 if (!chonk) return node;
                 for (const auto& matrix : external->getMatrices())
                     drawable->add(chonk, osg::Matrixf(osg::Matrixd(matrix) * parent));
+                _assets.push_back(external->getAssetReference());
                 return nullptr;
             }
 
@@ -1277,8 +1345,8 @@ namespace
                 if (auto* external = dynamic_cast<ExternalNode*>(node))
                 {
                     auto payload = external->getExternalNode();
-                    _ordinaryDependencies.push_back({external, payload});
                     if (!payload) return node;
+                    _assets.push_back(external->getAssetReference());
                     auto residual = convert(payload, parent, drawable, effective, oneSided, twoSided);
                     if (!residual) return nullptr;
                     osg::ref_ptr<osg::Group> copy = new osg::Group(*external, osg::CopyOp::SHALLOW_COPY);
@@ -1318,27 +1386,11 @@ namespace
             return copy->getNumChildren() ? copy.get() : nullptr;
         }
 
-        // Rebuild after load/reload, publishing only complete pages and retaining
-        // fallback branches. Cull modes use separate ordinary OSG state groups.
-        void rebuild()
+        // Converts the source graph into this group's children, publishing only complete pages and
+        // retaining fallback branches. Cull modes use separate ordinary OSG state groups. If a page
+        // cannot be published, the whole source graph becomes the only child and draws as it was.
+        void build(osg::Node* source)
         {
-            _dependencies.clear();
-            _ordinaryDependencies.clear();
-            if (_packUnique)
-            {
-                SceneBatchingCheck check;
-                _source->accept(check);
-                if (!check.canBatch())
-                {
-                    // Keep the original graph/state and allocate no Chonk pages.
-                    // A reload may turn this singleton into a useful batch, so
-                    // retain its external wrappers and reconsider on update.
-                    _ordinaryDependencies = std::move(check.dependencies);
-                    removeChildren(0, getNumChildren());
-                    addChild(_source);
-                    return;
-                }
-            }
             osg::ref_ptr<ChonkDrawable> drawable = new ChonkDrawable(_renderBin);
             drawable->setName(getName());
             osg::ref_ptr<ChonkDrawable> doubleSided;
@@ -1352,7 +1404,7 @@ namespace
                 frontPages.reset(new ScenePages(*_factory, drawable));
                 bothPages.reset(new ScenePages(*_factory, doubleSided));
             }
-            auto residual = convert(_source.get(), osg::Matrixd(), drawable.get(), nullptr,
+            auto residual = convert(source, osg::Matrixd(), drawable.get(), nullptr,
                 frontPages.get(), bothPages.get());
             if (_packUnique)
             {
@@ -1361,16 +1413,24 @@ namespace
             }
             if (_packUnique && (!frontPages->valid || !bothPages->valid))
             {
-                removeChildren(0, getNumChildren());
-                addChild(_source);
+                // The source graph holds its own asset references.
+                _assets.clear();
+                addChild(source);
                 return;
             }
+            // Many batches in one cell reference the same asset; one reference each is enough.
+            std::sort(_assets.begin(), _assets.end());
+            _assets.erase(std::unique(_assets.begin(), _assets.end()), _assets.end());
+            // Both drawables are complete. Index them here so that no intersection has to.
+            drawable->buildIntersectionIndex();
+            if (doubleSided)
+                doubleSided->buildIntersectionIndex();
+
             // Do not change the shared Chonk render-bin StateSet.
             osg::ref_ptr<osg::Group> rendered = new osg::Group();
             rendered->getOrCreateStateSet()->setAttributeAndModes(new osg::CullFace(osg::CullFace::BACK));
             rendered->getOrCreateStateSet()->setAttribute(new osg::FrontFace(osg::FrontFace::COUNTER_CLOCKWISE));
             if (!drawable->empty()) rendered->addChild(drawable);
-            removeChildren(0, getNumChildren());
             if (residual) addChild(residual);
             if (!drawable->empty()) addChild(rendered);
             if (doubleSided && !doubleSided->empty())
@@ -1384,21 +1444,6 @@ namespace
             if (_packUnique)
                 OE_DEBUG << LC << getName() << ": packed " << frontPages->count + bothPages->count
                     << " ordinary meshes" << std::endl;
-        }
-
-        // Ordinary assets publish new payload pointers on reload/unload; retain
-        // their wrappers so the manager can still notify this converted cell.
-        void refresh()
-        {
-            bool changed = false;
-            for (auto& dependency : _dependencies)
-            {
-                dependency.node->refresh();
-                changed |= dependency.node->getRenderRevision() != dependency.revision;
-            }
-            for (auto& dependency : _ordinaryDependencies)
-                changed |= dependency.node->getExternalNode() != dependency.payload;
-            if (changed) rebuild();
         }
     };
 }
@@ -1505,7 +1550,24 @@ ChonkGeometryPage::Ptr
 ChonkGeometryPageBuilder::finish()
 {
     auto page = std::move(_page);
-    return page && !page->_meshes.empty() ? page : ChonkGeometryPage::Ptr();
+    if (!page || page->_meshes.empty())
+        return {};
+
+    // The page is complete and lives as long as its tile; give back what vector growth over-allocated.
+    page->_storage->_vbo_store.shrink_to_fit();
+    page->_storage->_ebo_store.shrink_to_fit();
+
+    // Intersections need each mesh as plain geometry with a KdTree. Make them here, while
+    // loading, so that no query has to. A page stores each mesh's indices relative to that
+    // mesh's first vertex.
+    page->_proxyMeshes.reserve(page->_meshes.size());
+    for (const auto& mesh : page->_meshes)
+    {
+        page->_proxyMeshes.push_back(makeProxyMesh(page->_storage->name(),
+            page->vertices().data() + mesh.firstVertex, mesh.vertexCount,
+            page->indices().data() + mesh.firstIndex, mesh.indexCount));
+    }
+    return page;
 }
 
 Chonk::Ptr
@@ -1567,15 +1629,15 @@ ChonkFactory::convertScene(osg::Node* node, std::shared_ptr<ChonkFactory> factor
     {
         SceneBatchingCheck check;
         node->accept(check);
-        // Static singleton models need neither conversion nor an update wrapper.
-        // External assets retain the wrapper so reloads can change this decision.
-        if (!check.canBatch() && check.dependencies.empty()) return node;
+        // A singleton model keeps its original graph and state, and allocates no Chonk pages.
+        if (!check.canBatch()) return node;
     }
     return new ExternalChonkGroup(node, std::move(factory), packUnique, renderBin, twoSidedRenderBin);
 }
 
 bool
-ChonkFactory::load(osg::Node* node, Chonk* chonk, float far_pixel_scale, float near_pixel_scale)
+ChonkFactory::load(osg::Node* node, Chonk* chonk, float far_pixel_scale, float near_pixel_scale,
+    bool optimizeVertexOrder)
 {
     OE_SOFT_ASSERT_AND_RETURN(node != nullptr, false);
     OE_SOFT_ASSERT_AND_RETURN(chonk != nullptr, false);
@@ -1585,9 +1647,11 @@ ChonkFactory::load(osg::Node* node, Chonk* chonk, float far_pixel_scale, float n
     
     OE_PROFILING_ZONE;
 
-    // convert all primitive sets to indexed primitives
-    osgUtil::Optimizer o;
-    o.optimize(node, o.VERTEX_PRETRANSFORM | o.VERTEX_POSTTRANSFORM);
+    if (optimizeVertexOrder)
+    {
+        osgUtil::Optimizer o;
+        o.optimize(node, o.VERTEX_PRETRANSFORM | o.VERTEX_POSTTRANSFORM);
+    }
     
     // first count up the memory we need and allocate it
     Counter counter;
@@ -1641,6 +1705,7 @@ ChonkFactory::load(osg::Node* node, ChonkDrawable* drawable, float far_pixel_sca
             chonk->_lods.push_back({0u, chonk->_ebo_store.size(), far_pixel_scale, near_pixel_scale});
             chonk->_lods.back().alphaTested = chonk->hasAlphaTest(0, chonk->_vbo_store.size());
             chonk->getBound();
+            chonk->getOrCreateProxyMesh(); // this path does not go through ChonkDrawable::add
         };
         // Reuse the same encoder and material stack for both storage policies.
         ripper.writeMesh = [&](osg::Geometry& geometry, const osg::Matrixd& transform)
@@ -1674,7 +1739,7 @@ ChonkFactory::load(osg::Node* node, ChonkDrawable* drawable, float far_pixel_sca
         drawable->_batches.reserve(drawable->_batches.size() + staged.size());
         merge(staged, drawable->_batches); //.merge(staged);
         drawable->_materialArena = textures->getMaterialArena();
-        drawable->_proxy_dirty = true;
+        drawable->_proxyDirty.store(true, std::memory_order_release);
         drawable->dirtyGLObjects();
         drawable->dirtyBound();
         return true;
@@ -1745,7 +1810,7 @@ ChonkFactory::load(osg::Node* node, ChonkDrawable* drawable, float far_pixel_sca
     drawable->_pageBatches.reserve(drawable->_pageBatches.size() + staged.size());
     merge(staged, drawable->_pageBatches);
     drawable->_materialArena = textures->getMaterialArena();
-    drawable->_proxy_dirty = true;
+    drawable->_proxyDirty.store(true, std::memory_order_release);
     drawable->dirtyGLObjects();
     drawable->dirtyBound();
     return true;
@@ -1793,13 +1858,6 @@ ChonkDrawable::ChonkDrawable(int renderBinNumber) :
     // The ICO only accepts drawables for which VBOs or display lists are enabled:
     setUseVertexBufferObjects(true);
     installRenderBin(this);
-
-    // stores the proxy geometry for intersections, etc.
-    _proxy_verts = new osg::Vec3Array();
-    setVertexArray(_proxy_verts);
-    _proxy_indices = new osg::DrawElementsUInt(GL_TRIANGLES);
-    addPrimitiveSet(_proxy_indices);
-
 }
 
 ChonkDrawable::~ChonkDrawable()
@@ -1954,6 +2012,10 @@ ChonkDrawable::add(Chonk::Ptr chonk, const osg::Matrixf& xform, const osg::Vec2f
 {
     if (chonk)
     {
+        // Make the chonk's intersection mesh and KdTree now, while loading, so that no query
+        // has to. Only the first call for a chonk does any work.
+        chonk->getOrCreateProxyMesh();
+
         std::lock_guard<std::mutex> lock(_m);
         if (!acceptsArena(chonk->_materialArena))
         {
@@ -1962,7 +2024,7 @@ ChonkDrawable::add(Chonk::Ptr chonk, const osg::Matrixf& xform, const osg::Vec2f
         }
         _batches[chonk].push_back(makeInstance(chonk->getBound(), xform, local_uv));
         _materialArena = chonk->_materialArena;
-        _proxy_dirty = true;
+        _proxyDirty.store(true, std::memory_order_release);
 
         // flag all graphics states as requiring an update:
         dirtyGLObjects();
@@ -2031,7 +2093,7 @@ ChonkDrawable::add(ChonkGeometryPage::Ptr page, const std::vector<PagePlacement>
     auto& output = _pageBatches[page];
     output.insert(output.end(), encoded.begin(), encoded.end());
     _materialArena = page->_storage->_materialArena;
-    _proxy_dirty = true;
+    _proxyDirty.store(true, std::memory_order_release);
     dirtyGLObjects();
     dirtyBound();
     return true;
@@ -2213,69 +2275,70 @@ ChonkDrawable::releaseGLObjects(osg::State* state) const
 void
 ChonkDrawable::refreshProxy() const
 {
-    if (_proxy_dirty)
+    if (!_proxyDirty.load(std::memory_order_acquire))
+        return;
+
+    std::lock_guard<std::mutex> lock(_m);
+    if (!_proxyDirty.load(std::memory_order_relaxed))
+        return;
+
+    _proxy.clear();
+
+    // Only the list of batches is rebuilt here. The meshes and their KdTrees were made when
+    // each chonk was first placed and when each page was finished.
+    for (const auto& batch : _batches)
     {
-        std::lock_guard<std::mutex> lock(_m);
-
-        _proxy_verts->clear();
-        _proxy_indices->clear();
-
-        // Include selected page ranges in the CPU intersection proxy.
-        std::size_t num_verts = 0, num_indices = 0;
-        for (auto& batch : _batches)
+        const Instances& instances = batch.second;
+        if (!instances.empty())
         {
-            Chonk::Ptr c = batch.first;
-            for (auto& instance : batch.second)
-            {
-                num_verts += c->_vbo_store.size();
-                num_indices += c->_ebo_store.size();
-            }
+            _proxy.add(batch.first->getOrCreateProxyMesh(),
+                &instances.front().xform, unsigned(instances.size()), sizeof(Instance));
         }
-        for (const auto& batch : _pageBatches)
-            for (const auto& placement : batch.second)
-            {
-                const auto& mesh = batch.first->_meshes[placement.mesh];
-                num_verts += mesh.vertexCount;
-                num_indices += mesh.indexCount;
-            }
-        if (num_verts > std::numeric_limits<unsigned>::max())
-            throw std::length_error("Chonk intersection proxy exceeds index capacity");
-        _proxy_verts->reserve(num_verts);
-        _proxy_indices->reserve(num_indices);
+    }
 
-        // and populate
-        unsigned offset = 0;
-        for (auto& batch : _batches)
+    // A page's placements name their mesh one at a time. Each run of one mesh is a batch.
+    for (const auto& batch : _pageBatches)
+    {
+        const ChonkGeometryPage::Ptr& page = batch.first;
+        const std::vector<PageInstance>& placements = batch.second;
+        for (std::size_t first = 0; first < placements.size(); )
         {
-            Chonk::Ptr c = batch.first;
-            for (auto& instance : batch.second)
-            {
-                for (auto& vert : c->_vbo_store)
-                {
-                    _proxy_verts->push_back(vert.position * instance.xform);
-                }
-                for (auto& index : c->_ebo_store)
-                {
-                    _proxy_indices->push_back(index + offset);
-                }
-                offset += c->_vbo_store.size();
-            }
-        }
-        for (const auto& batch : _pageBatches)
-        {
-            const auto& page = *batch.first;
-            for (const auto& placement : batch.second)
-            {
-                const auto& mesh = page._meshes[placement.mesh];
-                for (unsigned i = 0; i < mesh.vertexCount; ++i)
-                    _proxy_verts->push_back(page.vertices()[mesh.firstVertex+i].position * placement.instance.xform);
-                for (unsigned i = 0; i < mesh.indexCount; ++i)
-                    _proxy_indices->push_back(page.indices()[mesh.firstIndex+i] + offset);
-                offset += mesh.vertexCount;
-            }
-        }
+            const ChonkGeometryPage::MeshId mesh = placements[first].mesh;
+            std::size_t end = first + 1;
+            while (end < placements.size() && placements[end].mesh == mesh)
+                ++end;
 
-        _proxy_dirty = false;
+            _proxy.add(page->getProxyMesh(mesh),
+                &placements[first].instance.xform, unsigned(end - first), sizeof(PageInstance));
+            first = end;
+        }
+    }
+
+    _proxyDirty.store(false, std::memory_order_release);
+}
+
+void
+ChonkDrawable::buildIntersectionIndex()
+{
+    refreshProxy();
+    _proxy.buildPlacementTree();
+}
+
+void
+ChonkDrawable::accept(osg::NodeVisitor& nv)
+{
+    if (Util::InstancedGeometryProxy::handles(nv))
+    {
+        refreshProxy();
+        _proxy.accept(nv, *this);
+        return;
+    }
+
+    if (nv.validNodeMask(*this))
+    {
+        nv.pushOntoNodePath(this);
+        nv.apply(*this);
+        nv.popFromNodePath();
     }
 }
 
@@ -2285,7 +2348,7 @@ ChonkDrawable::accept(osg::PrimitiveFunctor& f) const
     if (!empty())
     {
         refreshProxy();
-        osg::Geometry::accept(f);
+        _proxy.accept(f);
     }
 }
 
@@ -2295,8 +2358,19 @@ ChonkDrawable::accept(osg::PrimitiveIndexFunctor& f) const
     if (!empty())
     {
         refreshProxy();
-        osg::Geometry::accept(f);
+        _proxy.accept(f);
     }
+}
+
+bool
+ChonkDrawable::traversePlacements(osg::NodeVisitor& nv)
+{
+    if (empty())
+        return false;
+
+    refreshProxy();
+    _proxy.traverse(nv);
+    return true;
 }
 
 void
@@ -3073,26 +3147,6 @@ ChonkDrawable::GLObjects::release()
     _dirty = true;
 }
 
-// GL enums used by the occlusion pyramid that OSG's headers may not define.
-#ifndef GL_DEPTH_STENCIL_ATTACHMENT
-#define GL_DEPTH_STENCIL_ATTACHMENT 0x821A
-#endif
-#ifndef GL_FRAMEBUFFER_ATTACHMENT_COMPONENT_TYPE
-#define GL_FRAMEBUFFER_ATTACHMENT_COMPONENT_TYPE 0x8211
-#endif
-#ifndef GL_FRAMEBUFFER_ATTACHMENT_DEPTH_SIZE
-#define GL_FRAMEBUFFER_ATTACHMENT_DEPTH_SIZE 0x8216
-#endif
-#ifndef GL_FRAMEBUFFER_ATTACHMENT_STENCIL_SIZE
-#define GL_FRAMEBUFFER_ATTACHMENT_STENCIL_SIZE 0x8217
-#endif
-#ifndef GL_DEPTH32F_STENCIL8
-#define GL_DEPTH32F_STENCIL8 0x8CAD
-#endif
-#ifndef GL_READ_WRITE
-#define GL_READ_WRITE 0x88BA
-#endif
-
 namespace
 {
     //! Process-wide render-bin switches, all on by default; set through ChonkRenderBin.
@@ -3114,422 +3168,6 @@ namespace
     {
         static std::atomic<bool> flag{true};
         return flag;
-    }
-
-    //! GL 4.5 direct-state-access and bindless entry points for the occlusion pyramid. None of them
-    //! binds a texture unit, image unit or framebuffer, so OSG's state tracking stays valid.
-    //! Load with the owning context current.
-    struct HiZFunctions
-    {
-        void (GL_APIENTRY* createTextures)(GLenum, GLsizei, GLuint*) = nullptr;
-        void (GL_APIENTRY* textureStorage2D)(GLuint, GLsizei, GLenum, GLsizei, GLsizei) = nullptr;
-        void (GL_APIENTRY* textureParameteri)(GLuint, GLenum, GLint) = nullptr;
-        void (GL_APIENTRY* createFramebuffers)(GLsizei, GLuint*) = nullptr;
-        void (GL_APIENTRY* namedFramebufferTexture)(GLuint, GLenum, GLuint, GLint) = nullptr;
-        void (GL_APIENTRY* namedFramebufferDrawBuffer)(GLuint, GLenum) = nullptr;
-        void (GL_APIENTRY* namedFramebufferReadBuffer)(GLuint, GLenum) = nullptr;
-        GLenum (GL_APIENTRY* checkNamedFramebufferStatus)(GLuint, GLenum) = nullptr;
-        void (GL_APIENTRY* getNamedFramebufferAttachmentParameteriv)(GLuint, GLenum, GLenum, GLint*) = nullptr;
-        void (GL_APIENTRY* blitNamedFramebuffer)(GLuint, GLuint, GLint, GLint, GLint, GLint,
-            GLint, GLint, GLint, GLint, GLbitfield, GLenum) = nullptr;
-        GLuint64 (GL_APIENTRY* getTextureHandle)(GLuint) = nullptr;
-        void (GL_APIENTRY* makeTextureHandleResident)(GLuint64) = nullptr;
-        GLuint64 (GL_APIENTRY* getImageHandle)(GLuint, GLint, GLboolean, GLint, GLenum) = nullptr;
-        // Loaded here because OSG declares glMakeImageHandleResident without its access argument.
-        void (GL_APIENTRY* makeImageHandleResident)(GLuint64, GLenum) = nullptr;
-        void (GL_APIENTRY* uniformHandleui64)(GLint, GLuint64) = nullptr;
-        bool valid = false;
-
-        HiZFunctions()
-        {
-            osg::setGLExtensionFuncPtr(createTextures, "glCreateTextures");
-            osg::setGLExtensionFuncPtr(textureStorage2D, "glTextureStorage2D");
-            osg::setGLExtensionFuncPtr(textureParameteri, "glTextureParameteri");
-            osg::setGLExtensionFuncPtr(createFramebuffers, "glCreateFramebuffers");
-            osg::setGLExtensionFuncPtr(namedFramebufferTexture, "glNamedFramebufferTexture");
-            osg::setGLExtensionFuncPtr(namedFramebufferDrawBuffer, "glNamedFramebufferDrawBuffer");
-            osg::setGLExtensionFuncPtr(namedFramebufferReadBuffer, "glNamedFramebufferReadBuffer");
-            osg::setGLExtensionFuncPtr(checkNamedFramebufferStatus, "glCheckNamedFramebufferStatus");
-            osg::setGLExtensionFuncPtr(getNamedFramebufferAttachmentParameteriv,
-                "glGetNamedFramebufferAttachmentParameteriv");
-            osg::setGLExtensionFuncPtr(blitNamedFramebuffer, "glBlitNamedFramebuffer");
-            osg::setGLExtensionFuncPtr(getTextureHandle, "glGetTextureHandleARB");
-            osg::setGLExtensionFuncPtr(makeTextureHandleResident, "glMakeTextureHandleResidentARB");
-            osg::setGLExtensionFuncPtr(getImageHandle, "glGetImageHandleARB");
-            osg::setGLExtensionFuncPtr(makeImageHandleResident, "glMakeImageHandleResidentARB");
-            osg::setGLExtensionFuncPtr(uniformHandleui64, "glUniformHandleui64ARB");
-            valid = createTextures && textureStorage2D && textureParameteri && createFramebuffers &&
-                namedFramebufferTexture && namedFramebufferDrawBuffer && namedFramebufferReadBuffer &&
-                checkNamedFramebufferStatus && getNamedFramebufferAttachmentParameteriv &&
-                blitNamedFramebuffer && getTextureHandle && makeTextureHandleResident && getImageHandle &&
-                makeImageHandleResident && uniformHandleui64;
-        }
-    };
-
-    //! A texture or framebuffer created with direct state access and handed to osgEarth's object
-    //! pool, which deletes it on its own context once nothing else references it. Dropping the
-    //! last reference is therefore safe on any thread.
-    class HiZObject : public GLObject
-    {
-    public:
-        using Ptr = std::shared_ptr<HiZObject>;
-
-        //! Creates a 2D texture with immutable storage; call with the context current.
-        static Ptr texture(osg::State& state, const HiZFunctions& gl,
-            GLsizei levels, GLenum format, GLsizei width, GLsizei height, std::size_t bytes)
-        {
-            Ptr object(new HiZObject(GL_TEXTURE, state, bytes));
-            gl.createTextures(GL_TEXTURE_2D, 1, &object->_name);
-            gl.textureStorage2D(object->_name, levels, format, width, height);
-            GLObjectPool::get(state)->watch(object);
-            return object;
-        }
-
-        //! Creates a framebuffer object; call with the context current.
-        static Ptr framebuffer(osg::State& state, const HiZFunctions& gl)
-        {
-            Ptr object(new HiZObject(GL_FRAMEBUFFER_EXT, state, 0));
-            gl.createFramebuffers(1, &object->_name);
-            GLObjectPool::get(state)->watch(object);
-            return object;
-        }
-
-        //! Called by the pool with the context current. Deleting a texture also deletes its
-        //! bindless handles.
-        void release() override
-        {
-            if (_name == 0) return;
-            if (ns() == GL_FRAMEBUFFER_EXT) ext()->glDeleteFramebuffers(1, &_name);
-            else glDeleteTextures(1, &_name);
-            _name = 0;
-        }
-
-        GLsizei size() const override { return _bytes; }
-
-    private:
-        HiZObject(GLenum ns, osg::State& state, std::size_t bytes) :
-            GLObject(ns, state),
-            _bytes(GLsizei(std::min<std::size_t>(bytes, std::size_t(std::numeric_limits<GLsizei>::max())))) { }
-        GLsizei _bytes;
-    };
-
-    //! One camera's single-sample depth copy and farthest-depth pyramid in one graphics context.
-    //! Only that context's draw thread uses it.
-    struct HiZTarget
-    {
-        unsigned contextID = 0;
-        const osg::Camera* key = nullptr; // identity only
-        osg::observer_ptr<const osg::Camera> camera;
-        unsigned lastUsed = 0;
-        GLint source = -1; // framebuffer last copied from
-        GLenum sourceFormat = 0; // its depth format, or zero when it cannot be copied
-        GLint width = 0, height = 0, levels = 0;
-        GLenum format = 0; // format of the depth copy
-        HiZObject::Ptr depth, fbo, pyramid;
-        GLuint64 depthHandle = 0, pyramidHandle = 0;
-        std::vector<GLuint64> images; // one image handle per pyramid level
-        bool validated = false; // the first blit into this allocation raised no GL error
-        bool failed = false; // the camera's framebuffer cannot be copied: it keeps drawing everything
-
-        //! Drops the GL objects for the pool to delete; safe on any thread.
-        void release()
-        {
-            depth = fbo = pyramid = nullptr;
-            depthHandle = pyramidHandle = 0;
-            images.clear();
-            width = height = levels = 0;
-            format = 0;
-            validated = false;
-        }
-    };
-
-    //! Occlusion pyramids for every camera and context. The mutex guards the containers; entry
-    //! points stay loaded for the life of the process, and targets are shared so a concurrent
-    //! release cannot pull one out from under a draw.
-    struct HiZRegistry
-    {
-        std::mutex mutex;
-        std::unordered_map<unsigned, std::unique_ptr<HiZFunctions>> functions;
-        std::vector<std::shared_ptr<HiZTarget>> targets;
-    };
-
-    HiZRegistry& hizRegistry()
-    {
-        static HiZRegistry registry;
-        return registry;
-    }
-
-    //! Internal format matching a framebuffer's depth buffer, which a depth blit requires; zero when
-    //! there is no depth buffer or its format is unusual.
-    GLenum matchingDepthFormat(const HiZFunctions& gl, GLint fbo)
-    {
-        const GLenum depthAttachment = fbo ? GL_DEPTH_ATTACHMENT_EXT : GL_DEPTH;
-        const GLenum stencilAttachment = fbo ? GL_STENCIL_ATTACHMENT_EXT : GL_STENCIL;
-        GLint type = GL_NONE, bits = 0, component = GL_NONE, stencilType = GL_NONE, stencil = 0;
-        gl.getNamedFramebufferAttachmentParameteriv(fbo, depthAttachment,
-            GL_FRAMEBUFFER_ATTACHMENT_OBJECT_TYPE_EXT, &type);
-        if (type == GL_NONE)
-            return 0;
-        gl.getNamedFramebufferAttachmentParameteriv(fbo, depthAttachment, GL_FRAMEBUFFER_ATTACHMENT_DEPTH_SIZE, &bits);
-        gl.getNamedFramebufferAttachmentParameteriv(fbo, depthAttachment,
-            GL_FRAMEBUFFER_ATTACHMENT_COMPONENT_TYPE, &component);
-        gl.getNamedFramebufferAttachmentParameteriv(fbo, stencilAttachment,
-            GL_FRAMEBUFFER_ATTACHMENT_OBJECT_TYPE_EXT, &stencilType);
-        if (stencilType != GL_NONE)
-            gl.getNamedFramebufferAttachmentParameteriv(fbo, stencilAttachment,
-                GL_FRAMEBUFFER_ATTACHMENT_STENCIL_SIZE, &stencil);
-        if (component == GL_FLOAT && bits == 32) return stencil ? GL_DEPTH32F_STENCIL8 : GL_DEPTH_COMPONENT32F;
-        if (bits == 24) return stencil ? GL_DEPTH24_STENCIL8_EXT : GL_DEPTH_COMPONENT24;
-        if (stencil == 0 && bits == 16) return GL_DEPTH_COMPONENT16;
-        if (stencil == 0 && bits == 32) return GL_DEPTH_COMPONENT32;
-        return 0;
-    }
-
-    //! (Re)allocates a target's depth copy and floor-sized R32F pyramid, with resident handles.
-    //! Call with the context current; returns false when any piece is unavailable.
-    bool allocateHiZ(HiZTarget& t, osg::State& state, const HiZFunctions& gl, GLint width, GLint height,
-        GLenum format)
-    {
-        t.release();
-        t.width = width;
-        t.height = height;
-        t.format = format;
-
-        const std::size_t texels = std::size_t(width) * std::size_t(height);
-        const std::size_t texelBytes = format == GL_DEPTH32F_STENCIL8 ? 8u : format == GL_DEPTH_COMPONENT16 ? 2u : 4u;
-        t.depth = HiZObject::texture(state, gl, 1, format, width, height, texels * texelBytes);
-        t.depth->debugLabel("Chonk", "occlusion depth copy");
-        gl.textureParameteri(t.depth->name(), GL_TEXTURE_MIN_FILTER, GL_NEAREST);
-        gl.textureParameteri(t.depth->name(), GL_TEXTURE_MAG_FILTER, GL_NEAREST);
-        t.fbo = HiZObject::framebuffer(state, gl);
-        const bool stencil = format == GL_DEPTH24_STENCIL8_EXT || format == GL_DEPTH32F_STENCIL8;
-        gl.namedFramebufferTexture(t.fbo->name(),
-            stencil ? GL_DEPTH_STENCIL_ATTACHMENT : GL_DEPTH_ATTACHMENT_EXT, t.depth->name(), 0);
-        gl.namedFramebufferDrawBuffer(t.fbo->name(), GL_NONE);
-        gl.namedFramebufferReadBuffer(t.fbo->name(), GL_NONE);
-        if (gl.checkNamedFramebufferStatus(t.fbo->name(), GL_DRAW_FRAMEBUFFER_EXT) != GL_FRAMEBUFFER_COMPLETE_EXT)
-            return false;
-
-        // Level 0 halves the viewport; like GL mipmaps, sizes round down, to 1x1 at the top.
-        const GLint w0 = std::max(1, width/2), h0 = std::max(1, height/2);
-        t.levels = 1;
-        while ((std::max(w0, h0) >> t.levels) > 0) ++t.levels;
-        t.pyramid = HiZObject::texture(state, gl, t.levels, GL_R32F, w0, h0,
-            std::size_t(w0) * std::size_t(h0) * 16u / 3u);
-        t.pyramid->debugLabel("Chonk", "occlusion pyramid");
-        gl.textureParameteri(t.pyramid->name(), GL_TEXTURE_MIN_FILTER, GL_NEAREST_MIPMAP_NEAREST);
-        gl.textureParameteri(t.pyramid->name(), GL_TEXTURE_MAG_FILTER, GL_NEAREST);
-        gl.textureParameteri(t.pyramid->name(), GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
-        gl.textureParameteri(t.pyramid->name(), GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-
-        // Handles freeze the sampler state set above.
-        t.depthHandle = gl.getTextureHandle(t.depth->name());
-        t.pyramidHandle = gl.getTextureHandle(t.pyramid->name());
-        if (t.depthHandle == 0 || t.pyramidHandle == 0)
-            return false;
-        gl.makeTextureHandleResident(t.depthHandle);
-        gl.makeTextureHandleResident(t.pyramidHandle);
-        for (GLint level = 0; level < t.levels; ++level)
-        {
-            const GLuint64 image = gl.getImageHandle(t.pyramid->name(), level, GL_FALSE, 0, GL_R32F);
-            if (image == 0)
-                return false;
-            gl.makeImageHandleResident(image, GL_READ_WRITE);
-            t.images.push_back(image);
-        }
-        return true;
-    }
-
-    //! What buildHiZ publishes for the late culling pass.
-    struct HiZResult
-    {
-        GLuint64 handle = 0; // resident sampler handle of the pyramid
-        osg::Vec4f params; // viewport width and height, levels, +1 forward / -1 reverse
-        osg::Vec2f depthMapping; // clip Z/W to window depth, including glDepthRange
-    };
-
-    //! Copies the draw framebuffer's depth under the current viewport and reduces it into the camera's
-    //! pyramid with the applied pyramid program. Call on the camera's draw thread. Returns false,
-    //! publishing nothing, when anything is unavailable; the late pass then keeps every instance.
-    bool buildHiZ(osg::State& state, const osg::Camera* camera, unsigned frameNumber, HiZResult& result)
-    {
-        const osg::Viewport* viewport = state.getCurrentViewport();
-        auto program = state.getLastAppliedProgramObject();
-        if (!camera || !viewport || !program || !program->isLinked())
-            return false;
-
-        // A missing uniform means some other program is active (a broken build or an override).
-        auto location = [&](const char* name) { return program->getUniformLocation(osg::Uniform::getNameID(name)); };
-        const GLint depthLoc = location("oe_hiz_depth");
-        const GLint sourceLoc = location("oe_hiz_source");
-        const GLint targetLoc = location("oe_hiz_target");
-        const GLint sourceSizeLoc = location("oe_hiz_source_size");
-        const GLint targetSizeLoc = location("oe_hiz_target_size");
-        const GLint fromDepthLoc = location("oe_hiz_from_depth");
-        const GLint reverseLoc = location("oe_hiz_reverse_z");
-        if (depthLoc < 0 || sourceLoc < 0 || targetLoc < 0 || sourceSizeLoc < 0 || targetSizeLoc < 0 ||
-            fromDepthLoc < 0 || reverseLoc < 0)
-            return false;
-
-        // Read applied state, not camera settings: inherited overrides can supply the depth convention.
-        // GL 4.5 clip control is available wherever this pyramid's DSA entry points are supported.
-        GLint depthFunc = GL_LESS, clipDepth = 0, clipOrigin = 0;
-        GLdouble depthRange[2] = {0.0, 1.0};
-        glGetIntegerv(GL_DEPTH_FUNC, &depthFunc);
-        glGetIntegerv(GL_CLIP_DEPTH_MODE, &clipDepth);
-        glGetIntegerv(GL_CLIP_ORIGIN, &clipOrigin);
-        glGetDoublev(GL_DEPTH_RANGE, depthRange);
-        const bool reverse = depthFunc == GL_GREATER || depthFunc == GL_GEQUAL;
-        // The screen bounds currently assume a lower-left origin. Unsupported tests or a collapsed
-        // depth range cannot prove occlusion; let the late pass retain every instance instead.
-        if (!glIsEnabled(GL_DEPTH_TEST) || clipOrigin != GL_LOWER_LEFT ||
-            (!reverse && depthFunc != GL_LESS && depthFunc != GL_LEQUAL) || depthRange[0] == depthRange[1])
-            return false;
-        const double span = depthRange[1] - depthRange[0];
-        const double scale = clipDepth == GL_ZERO_TO_ONE ? span : 0.5 * span;
-        const double bias = clipDepth == GL_ZERO_TO_ONE ? depthRange[0] : depthRange[0] + 0.5 * span;
-
-        const GLint x = GLint(viewport->x()), y = GLint(viewport->y());
-        const GLint width = GLint(viewport->width()), height = GLint(viewport->height());
-        if (width < 2 || height < 2)
-            return false;
-
-        auto& registry = hizRegistry();
-        const unsigned contextID = state.getContextID();
-        HiZFunctions* gl = nullptr;
-        std::shared_ptr<HiZTarget> target;
-        {
-            std::lock_guard<std::mutex> lock(registry.mutex);
-            auto& functions = registry.functions[contextID];
-            if (!functions) functions.reset(new HiZFunctions());
-            gl = functions.get();
-            if (!gl->valid)
-                return false;
-
-            // Retire this context's targets for dead cameras (even one whose address was reused)
-            // and for cameras that stopped drawing.
-            auto& targets = registry.targets;
-            for (auto i = targets.begin(); i != targets.end(); )
-            {
-                const HiZTarget& t = **i;
-                if (t.contextID == contextID &&
-                    (!t.camera.valid() || (t.key != camera && frameNumber - t.lastUsed > 600u)))
-                    i = targets.erase(i);
-                else
-                    ++i;
-            }
-            for (auto& t : targets)
-                if (t->contextID == contextID && t->key == camera) target = t;
-            if (!target)
-            {
-                target = std::make_shared<HiZTarget>();
-                target->contextID = contextID;
-                target->key = camera;
-                target->camera = camera;
-                targets.push_back(target);
-            }
-        }
-
-        HiZTarget& t = *target;
-        t.lastUsed = frameNumber;
-        if (t.failed)
-            return false;
-
-        GLint source = 0;
-        glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING_EXT, &source);
-        if (source != t.source)
-        {
-            t.source = source;
-            t.sourceFormat = matchingDepthFormat(*gl, source);
-        }
-        if (!t.depth || width != t.width || height != t.height || t.sourceFormat != t.format)
-        {
-            // A target without a depth buffer (or with an unusual one) simply keeps drawing everything.
-            if (t.sourceFormat == 0)
-            {
-                t.release();
-                t.failed = true;
-                OE_INFO << LC << "Occlusion culling off for camera \"" << camera->getName()
-                    << "\": no copyable depth buffer" << std::endl;
-                return false;
-            }
-            if (!allocateHiZ(t, state, *gl, width, height, t.sourceFormat))
-            {
-                t.release();
-                t.failed = true;
-                OE_WARN << LC << "Occlusion culling disabled for camera \"" << camera->getName()
-                    << "\": depth pyramid allocation failed" << std::endl;
-                return false;
-            }
-        }
-
-        // Errors raised earlier by other code are not the blit's; drain them before checking it.
-        if (!t.validated)
-            for (int i = 0; i < 16 && glGetError() != GL_NO_ERROR; ++i) { }
-
-        // A depth blit keeps one sample of each multisampled pixel. The scissor test is the only
-        // fragment operation that applies to blits, so lift it for the copy.
-        const GLboolean scissor = glIsEnabled(GL_SCISSOR_TEST);
-        if (scissor) glDisable(GL_SCISSOR_TEST);
-        gl->blitNamedFramebuffer(source, t.fbo->name(), x, y, x + width, y + height, 0, 0, width, height,
-            GL_DEPTH_BUFFER_BIT, GL_NEAREST);
-        if (scissor) glEnable(GL_SCISSOR_TEST);
-
-        if (!t.validated)
-        {
-            if (glGetError() != GL_NO_ERROR)
-            {
-                t.release();
-                t.failed = true;
-                OE_WARN << LC << "Occlusion culling disabled for camera \"" << camera->getName()
-                    << "\": its depth buffer cannot be copied" << std::endl;
-                return false;
-            }
-            t.validated = true;
-        }
-
-        // Each dispatch halves the previous level, keeping the farthest depth.
-        auto ext = state.get<osg::GLExtensions>();
-        gl->uniformHandleui64(depthLoc, t.depthHandle);
-        ext->glUniform1i(reverseLoc, reverse ? 1 : 0);
-        GLint sw = width, sh = height;
-        GLint tw = std::max(1, sw/2), th = std::max(1, sh/2);
-        for (GLint level = 0; level < t.levels; ++level)
-        {
-            ext->glUniform1i(fromDepthLoc, level == 0 ? 1 : 0);
-            gl->uniformHandleui64(sourceLoc, t.images[level > 0 ? level - 1 : 0]);
-            gl->uniformHandleui64(targetLoc, t.images[level]);
-            ext->glUniform2i(sourceSizeLoc, sw, sh);
-            ext->glUniform2i(targetSizeLoc, tw, th);
-            ext->glDispatchCompute(GLuint((tw + 7)/8), GLuint((th + 7)/8), 1u);
-            ext->glMemoryBarrier(GL_SHADER_IMAGE_ACCESS_BARRIER_BIT);
-            sw = tw;
-            sh = th;
-            tw = std::max(1, tw/2);
-            th = std::max(1, th/2);
-        }
-        ext->glMemoryBarrier(GL_TEXTURE_FETCH_BARRIER_BIT);
-
-        result.handle = t.pyramidHandle;
-        result.params.set(float(width), float(height), float(t.levels), reverse ? -1.0f : 1.0f);
-        result.depthMapping.set(float(scale), float(bias));
-        return true;
-    }
-
-    //! Forgets one context's occlusion pyramids (every context's when state is null). The object
-    //! pool deletes their GL objects on the owning context, so any thread may call this.
-    void releaseHiZ(osg::State* state)
-    {
-        auto& registry = hizRegistry();
-        std::lock_guard<std::mutex> lock(registry.mutex);
-        auto& targets = registry.targets;
-        for (auto i = targets.begin(); i != targets.end(); )
-        {
-            if (state == nullptr || (*i)->contextID == state->getContextID())
-                i = targets.erase(i);
-            else
-                ++i;
-        }
     }
 }
 
@@ -3788,8 +3426,10 @@ ChonkRenderBin::HiZLeaf::HiZLeaf(osgUtil::RenderLeaf* leaf, ChonkDrawable::Occlu
 void
 ChonkRenderBin::HiZLeaf::draw(osg::State& state)
 {
-    HiZResult result;
-    _frame->hizValid = buildHiZ(state, _frame->camera, _frame->frameNumber, result);
+    // The bin applied the pyramid program for this leaf; a pyramid per camera serves every Chonk bin.
+    DepthPyramid::Result result;
+    _frame->hizValid = DepthPyramid::build(state, state.getLastAppliedProgramObject(), _frame->camera, nullptr,
+        _frame->frameNumber, result);
     _frame->hiz = result.handle;
     _frame->hizParams = result.params;
     _frame->hizDepthMapping = result.depthMapping;
@@ -3921,7 +3561,7 @@ ChonkRenderBin::releaseSharedGLObjects(osg::State* state)
         proto->_bandProgram->releaseGLObjects(state);
     if (proto->_hizSS.valid())
         proto->_hizSS->releaseGLObjects(state);
-    releaseHiZ(state);
+    DepthPyramid::release(state);
 }
 
 
