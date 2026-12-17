@@ -14,6 +14,7 @@
 #include <osgEarth/SelectExtentTool>
 #include <osgEarth/TerrainEngineNode>
 #include <osgEarth/GeoMath>
+#include <osg/Stats>
 
 namespace osgEarth
 {
@@ -76,7 +77,8 @@ namespace osgEarth
                     _sseControls = ImGuiDetail::ScreenSpaceErrorControls::install(*engine);
                     _sseEngine = engine->getNode();
                 }
-                auto sseRows = _sseControls->rows(ri.getState()->getFrameStamp());
+                const auto* frameStamp = ri.getState()->getFrameStamp();
+                auto sseRows = _sseControls->rows(frameStamp);
 
                 static unsigned u32_one = 1;
 
@@ -85,6 +87,21 @@ namespace osgEarth
                 if (ImGuiLTable::Begin("terraingui"))
                 {
                     ImGuiLTable::Text("Resident Tiles", "%u", engine->getNumResidentTiles());
+
+                    // This panel runs after drawing. Only read the current camera's count for this frame.
+                    const auto* drawCamera = ri.getCurrentCamera();
+                    const auto* stats = drawCamera ? drawCamera->getStats() : nullptr;
+                    double drawnTiles = 0.0;
+                    if (stats && frameStamp && stats->collectStats("osgEarth.SSE"))
+                    {
+                        // No cull for this camera this frame means no terrain was submitted.
+                        stats->getAttribute(frameStamp->getFrameNumber(), "osgEarth.SurfaceTiles", drawnTiles);
+                        ImGuiLTable::Text("Drawn Tiles", "%.0f", drawnTiles);
+                    }
+                    else
+                        ImGuiLTable::TextUnformatted("Drawn Tiles", "N/A");
+                    if (ImGui::IsItemHovered())
+                        ImGui::SetTooltip("Surface tiles submitted for this camera this frame, counted once across layers.");
 
                     int minResident = options.getMinResidentTiles();
                     if (ImGuiLTable::SliderInt("Resident Cache Size", &minResident, 0, 5000))

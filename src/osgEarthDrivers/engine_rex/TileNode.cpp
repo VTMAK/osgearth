@@ -334,30 +334,18 @@ TileNode::shouldSubDivide(TerrainCuller* culler, const SelectionInfo& selectionI
         currLOD != selectionInfo.getNumLODs()-1 &&
         currLOD < _context->options().getMaxLOD())
     {
-        // In PSOS mode, subdivide when the on-screen size of a tile exceeds the maximum
-        // allowable on-screen tile size in pixels.
         if (_context->options().getLODMethod() == LODMethod::SCREEN_SPACE)
         {
-            // assume the imagery of a tile to be this dimension (pixels). If so, once the
-            // size of tile geometry on screen exceeds that, it's time to subdivide.
-            float tileImagerySize = _context->options().getTilePixelSize();
-
-            float tileGeometrySizeInPixels = -1.0;
-
-            if (context->getEngine()->getComputeTilePixelSizeCallback())
+            const auto& lod = culler->_screenSpaceLOD;
+            const auto& callback = context->getEngine()->getComputeTilePixelSizeCallback();
+            if (callback)
             {
-                tileGeometrySizeInPixels = (context->getEngine()->getComputeTilePixelSizeCallback())(this, *culler->_cv);
+                const float pixels = callback(this, *culler->_cv);
+                if (pixels > 0.0f)
+                    return pixels > lod.threshold;
             }
 
-            if (tileGeometrySizeInPixels <= 0.0)
-            {
-                tileGeometrySizeInPixels = _surface->getPixelSize(culler);
-            }
-        
-            // SSE is the amount of error we are willing to tolerate in the screen space size
-            float pixelSizeThreshold = tileImagerySize + culler->getTerrainScreenSpaceError() + culler->getScreenSpaceError();
-
-            return (tileGeometrySizeInPixels > pixelSizeThreshold);
+            return lod.shouldSubdivide(_surface->_lodBounds, culler->getCurrentCullingSet());
         }
 
         // In DISTANCE-TO-EYE mode, use the visibility ranges precomputed in the SelectionInfo.

@@ -5,6 +5,7 @@
 #pragma once
 
 #include "EngineContext"
+#include "ScreenSpaceLOD"
 #include "TerrainRenderData"
 #include "SelectionInfo"
 #include <osgEarth/Containers>
@@ -47,8 +48,7 @@ namespace osgEarth { namespace REX
         bool _acceptSurfaceNodes;
         TerrainRenderData _terrain;
         osg::ref_ptr<Horizon> _horizon;
-        float _sse = 0.0f;
-        float _terrainSSE = 0.0f;
+        ScreenSpaceLOD _screenSpaceLOD;
         unsigned _surfaceTiles = 0u;
 
     public:
@@ -74,17 +74,6 @@ namespace osgEarth { namespace REX
         bool isCulledToBBox(osg::Transform* node, const osg::BoundingBox& box);
 
         void removeLayer(const Layer* layer);
-
-        void setScreenSpaceError(float value) {
-            _sse = value;
-        }
-
-        float getScreenSpaceError() const {
-            return _sse;
-        }
-
-        void setTerrainScreenSpaceError(float value) { _terrainSSE = value; }
-        float getTerrainScreenSpaceError() const { return _terrainSSE; }
 
     public: // osg::NodeVisitor
         void apply(osg::Node& node);

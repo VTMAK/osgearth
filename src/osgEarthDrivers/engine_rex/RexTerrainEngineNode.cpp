@@ -750,8 +750,10 @@ RexTerrainEngineNode::cull_traverse(osg::NodeVisitor& nv)
     // install the SSE:
     float global_sse = 0.0f;
     nv.getUserValue("oe_sse", global_sse);
-    culler.setScreenSpaceError(global_sse);
-    culler.setTerrainScreenSpaceError(getScreenSpaceError(*cv));
+    const float terrain_sse = getScreenSpaceError(*cv);
+    const auto& options = culler.getEngineContext()->options();
+    if (options.getLODMethod() == LODMethod::SCREEN_SPACE)
+        culler._screenSpaceLOD.set(culler, options.getTilePixelSize() + terrain_sse + global_sse);
 
     // Assemble the terrain drawables:
     _terrain->accept(culler);
@@ -763,8 +765,11 @@ RexTerrainEngineNode::cull_traverse(osg::NodeVisitor& nv)
     {
         unsigned frame = nv.getFrameStamp()->getFrameNumber();
         stats->setAttribute(frame, "osgEarth.MapSSE", global_sse);
-        stats->setAttribute(frame, "osgEarth.TerrainSSE", culler.getTerrainScreenSpaceError());
-        stats->setAttribute(frame, "osgEarth.SurfaceTiles", culler._surfaceTiles);
+        stats->setAttribute(frame, "osgEarth.TerrainSSE", terrain_sse);
+        // Hidden terrain still traverses into an empty render bin to keep paging active.
+        bool visible = true;
+        nv.getUserValue("oe_visible", visible);
+        stats->setAttribute(frame, "osgEarth.SurfaceTiles", visible ? culler._surfaceTiles : 0u);
     }
 
     // If we're using geometry pooling, optimize the drawable forf shared state

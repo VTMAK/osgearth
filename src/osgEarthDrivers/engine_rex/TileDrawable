@@ -55,7 +55,6 @@ namespace osgEarth { namespace REX
         std::vector<osg::Vec3> _mesh;
         osg::BoundingBox _bboxOffsets;
         ModifyBoundingBoxCallback* _bboxCB;
-        mutable float _bboxRadius, _bboxHalfWidth, _bboxHalfHeight;
 
     private:
 

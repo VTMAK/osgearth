@@ -171,8 +171,10 @@ SurfaceNode::updateCullingData()
     _childrenCorners[3][6] =  maxZMedians[2];
     _childrenCorners[3][7] =  box.corner(7);
 
-    // Transform the child corners to world space    
     const osg::Matrix& local2world = getMatrix();
+    _lodBounds.set(box, local2world);
+
+    // Transform the child corners to world space
     for (int i = 0; i < 4; ++i)
     {
         for (int j = 0; j < 8; ++j)
